@@ -24,8 +24,8 @@ async function requestKey(clientId, name) {
   })
 }
 
-async function readPart(key, id) {
-  const response = await fetch(root + 'vault/' + id + '.enc', { redirect: 'error' })
+async function readPart(key, id, winter) {
+  const response = await fetch(root + (winter ? 'winter/' : '') + 'vault/' + id + '.enc', { redirect: 'error' })
   if (!response.ok) throw new Error('Missing part')
   const bytes = new Uint8Array(await response.arrayBuffer())
   return new Uint8Array(await crypto.subtle.decrypt({
@@ -61,8 +61,12 @@ async function serve(event, name) {
   let part = Math.floor(start / step)
   const body = event.request.method === 'HEAD' ? null : new ReadableStream({
     async pull(controller) {
+      if (part > Math.floor(start / step)) {
+        const current = await requestKey(event.clientId, name)
+        if (!current || current.entry.parts[part] !== parts[part]) return controller.error(new Error('Session ended'))
+      }
       const offset = part * step
-      const bytes = await readPart(key, parts[part++])
+      const bytes = await readPart(key, parts[part++], grant.winter)
       controller.enqueue(bytes.subarray(Math.max(0, start - offset), end + 1 - offset))
       if (part * step > end) controller.close()
     }
@@ -76,7 +80,7 @@ self.addEventListener('fetch', event => {
   const name = decodeURIComponent(url.pathname.slice(new URL(root).pathname.length))
   if (name === 'index.html' && url.search === '?app' && event.request.mode !== 'navigate') {
     event.respondWith(serve(event, name))
-  } else if (!publicFiles.has(name) && !name.startsWith('vault/')) {
+  } else if (!publicFiles.has(name) && !['winter/key.json', 'winter/manifest.enc'].includes(name) && !name.startsWith('vault/')) {
     event.respondWith(event.request.mode === 'navigate'
       ? new Response(null, { status: 403 }) : serve(event, name))
   }

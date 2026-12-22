@@ -8,12 +8,14 @@
   const encode = value => new TextEncoder().encode(value)
   const hex = value => Uint8Array.from(value.match(/../g), pair => parseInt(pair, 16))
   const channel = window.BroadcastChannel && new BroadcastChannel('private:' + location.pathname.replace(/index\.html$/, ''))
-  let key, index, limit, idle
+  let key, index, limit, idle, story
   let generation = 0
 
   function clear() {
     generation++
-    key = index = null
+    if (access.destroyWorld) access.destroyWorld()
+    access.destroyWorld = null
+    key = index = story = null
     input.value = ''
     document.querySelectorAll('audio,video').forEach(media => media.pause())
   }
@@ -74,8 +76,11 @@
     if (event.data.lock && key) return lock()
     const name = event.data.name
     if (event.ports[0]) {
-      const entry = valid() && Object.prototype.hasOwnProperty.call(index, name) && index[name]
-      event.ports[0].postMessage(entry ? { key, entry } : null)
+      const winter = name.startsWith('__winter__/')
+      const path = winter ? name.slice('__winter__/'.length) : name
+      const area = winter ? story : { key, index }
+      const entry = valid() && area && area.index && Object.prototype.hasOwnProperty.call(area.index, path) && area.index[path]
+      event.ports[0].postMessage(entry ? { key: area.key, entry, winter } : null)
     }
   })
 
@@ -84,8 +89,8 @@
     if (!result.ok) throw new Error('Resource unavailable')
     return result
   }
-  async function unlock(username, password) {
-    const { version, salt, wrapped, iterations } = await (await read('key.json')).json()
+  async function unlock(username, password, prefix = '') {
+    const { version, salt, wrapped, iterations, winter } = await (await read(prefix + 'key.json')).json()
     if (!username || version !== 2 || iterations !== 600000) throw new Error('Invalid package')
     const subtle = crypto.subtle
     const base = await subtle.importKey('raw', encode(JSON.stringify([username, password])), 'PBKDF2', false, ['deriveKey'])
@@ -95,12 +100,66 @@
     const open = (secret, label, data) => subtle.decrypt({
       name: 'AES-GCM', iv: data.subarray(0, 12), additionalData: encode(label)
     }, secret, data.subarray(12))
-    const raw = await open(wrapping, 'master', hex(wrapped))
+    let raw
+    try {
+      raw = await open(wrapping, 'master', hex(wrapped))
+    } catch (error) {
+      if (prefix || error.name !== 'OperationError') throw error
+      return unlock(username, password, 'winter/')
+    }
     const master = await subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt'])
     new Uint8Array(raw).fill(0)
-    const bytes = new Uint8Array(await (await read('manifest.enc')).arrayBuffer())
+    const bytes = new Uint8Array(await (await read(prefix + 'manifest.enc')).arrayBuffer())
     const manifest = await open(master, 'manifest', bytes)
-    return [master, JSON.parse(new TextDecoder().decode(manifest))]
+    const area = { key: master, index: JSON.parse(new TextDecoder().decode(manifest)) }
+    if (prefix) return { story: area }
+    if (!winter) return area
+    const material = await open(master, 'winter-v1', hex(winter))
+    const secret = await subtle.importKey('raw', material, 'AES-GCM', false, ['decrypt'])
+    new Uint8Array(material).fill(0)
+    const encrypted = new Uint8Array(await (await read('winter/manifest.enc')).arrayBuffer())
+    const decoded = await open(secret, 'manifest', encrypted)
+    area.story = { key: secret, index: JSON.parse(new TextDecoder().decode(decoded)) }
+    return area
+  }
+  async function enterWinter() {
+    if (!valid() || !story || access.destroyWorld) throw new Error('Unavailable')
+    const title = document.title
+    const home = document.getElementById('app')
+    const styles = [...document.querySelectorAll('link[rel=stylesheet],style')].filter(el => !el.disabled)
+    const css = document.createElement('link')
+    const script = document.createElement('script')
+    const mount = document.createElement('div')
+    mount.id = 'app'
+    function restore() {
+      if (access.destroyWorld) access.destroyWorld()
+      access.destroyWorld = access.returnHome = null
+      css.remove()
+      script.remove()
+      styles.forEach(el => { el.disabled = false })
+      document.title = title
+      if (home) document.body.replaceChildren(home)
+    }
+    if (home) access.returnHome = restore
+    try {
+      styles.forEach(el => { el.disabled = true })
+      document.body.replaceChildren(mount)
+      css.rel = 'stylesheet'
+      css.href = './__winter__/winter.css'
+      script.src = './__winter__/winter.js'
+      for (const element of [css, script]) {
+        await new Promise((resolve, reject) => {
+          element.onload = resolve
+          element.onerror = reject
+          document.head.appendChild(element)
+        })
+        if (!valid()) throw new Error('Expired')
+      }
+      if (!access.destroyWorld) throw new Error('Mount failed')
+    } catch (error) {
+      if (valid()) restore()
+      throw error
+    }
   }
   async function start() {
     const html = await (await read('index.html?app')).text()
@@ -128,7 +187,9 @@
     alert.textContent = '正在解锁…'
     const attempt = ++generation
     try {
-      const pending = unlock(account.value.trim(), input.value)
+      const username = account.value.trim()
+      const password = input.value
+      const pending = unlock(username, password)
       input.value = ''
       const secrets = await pending
       await worker.register('./sw.js', { updateViaCache: 'none' })
@@ -140,9 +201,14 @@
       if (generation !== attempt) return
       limit = Date.now() + 28800000
       idle = Date.now() + 1800000
-      key = secrets[0]
-      index = secrets[1]
-      await start()
+      story = secrets.story
+      key = secrets.key || story.key
+      index = secrets.index
+      window.privateAccess = access
+      if (index) {
+        access.enterWinter = enterWinter
+        await start()
+      } else await enterWinter()
     } catch {
       if (key) {
         clear()
