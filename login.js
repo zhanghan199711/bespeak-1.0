@@ -10,6 +10,7 @@
   const channel = window.BroadcastChannel && new BroadcastChannel('private:' + location.pathname.replace(/index\.html$/, ''))
   let key, index, limit, idle, story
   let generation = 0
+  let startupStage
 
   function clear() {
     generation++
@@ -162,14 +163,19 @@
     }
   }
   async function start() {
+    startupStage = '首页文档'
     const html = await (await read('index.html?app')).text()
     const doc = new DOMParser().parseFromString(html, 'text/html')
+    if (!doc.getElementById('app')) throw new Error('Invalid application document')
     window.privateAccess = access
     const load = (tag, attr, url) => new Promise((resolve, reject) => {
       const element = document.createElement(tag)
       if (tag === 'link') element.rel = 'stylesheet'
       element.onload = resolve
-      element.onerror = reject
+      element.onerror = () => {
+        startupStage = tag === 'link' ? '首页样式' : '首页脚本'
+        reject(new Error('Resource unavailable'))
+      }
       element[attr] = url
       document.head.appendChild(element)
     })
@@ -208,11 +214,20 @@
       if (index) {
         access.enterWinter = enterWinter
         await start()
-      } else await enterWinter()
-    } catch {
+      } else {
+        startupStage = '圣诞页面'
+        await enterWinter()
+      }
+    } catch (error) {
       if (key) {
         clear()
-        document.body.textContent = '资源加载失败，请刷新页面并检查发布包。'
+        const reason = navigator.onLine === false ? '网络已断开' :
+          error instanceof TypeError ? '请求中断' : '请检查网络'
+        document.body.textContent = startupStage + '加载失败（' + reason + '）。'
+        const retry = document.createElement('button')
+        retry.textContent = '刷新并重新登录'
+        retry.onclick = () => location.reload()
+        document.body.appendChild(retry)
         return
       }
       alert.textContent = '用户名或密码错误、加密包损坏或浏览器无法启用解密服务。'

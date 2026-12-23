@@ -24,8 +24,9 @@ async function requestKey(clientId, name) {
   })
 }
 
-async function readPart(key, id, winter) {
-  const response = await fetch(root + (winter ? 'winter/' : '') + 'vault/' + id + '.enc', { redirect: 'error' })
+async function readPart(key, id, winter, retry) {
+  const url = root + (winter ? 'winter/' : '') + 'vault/' + id + '.enc'
+  const response = await fetch(url, { redirect: 'error', cache: retry ? 'reload' : 'default' })
   if (!response.ok) throw new Error('Missing part')
   const bytes = new Uint8Array(await response.arrayBuffer())
   return new Uint8Array(await crypto.subtle.decrypt({
@@ -66,7 +67,17 @@ async function serve(event, name) {
         if (!current || current.entry.parts[part] !== parts[part]) return controller.error(new Error('Session ended'))
       }
       const offset = part * step
-      const bytes = await readPart(key, parts[part++], grant.winter)
+      const id = parts[part++]
+      let bytes
+      try {
+        bytes = await readPart(key, id, grant.winter, false)
+      } catch (error) {
+        if (name !== 'index.html' && !/\.(css|js)$/.test(name)) throw error
+        await new Promise(resolve => setTimeout(resolve, 500))
+        const current = await requestKey(event.clientId, name)
+        if (!current || current.entry.parts[part - 1] !== id) throw error
+        bytes = await readPart(current.key, id, current.winter, true)
+      }
       controller.enqueue(bytes.subarray(Math.max(0, start - offset), end + 1 - offset))
       if (part * step > end) controller.close()
     }
