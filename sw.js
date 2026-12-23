@@ -4,7 +4,7 @@ self.addEventListener('install', event => event.waitUntil(self.skipWaiting()))
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))
 
 // No persistent worker session. Only the requesting document can grant access.
-async function requestKey(clientId, name) {
+async function requestKey(clientId, name, buffer = false) {
   if (!clientId) return null
   const client = await self.clients.get(clientId)
   if (!client) return null
@@ -15,12 +15,9 @@ async function requestKey(clientId, name) {
       port1.close()
       resolve(value)
     }
-    const timer = setTimeout(() => {
-      client.postMessage({ lock: true })
-      finish(null)
-    }, 10000)
+    const timer = setTimeout(() => finish(null), buffer ? 65000 : 10000)
     port1.onmessage = event => finish(event.data)
-    client.postMessage({ name }, [port2])
+    client.postMessage({ name, buffer }, [port2])
   })
 }
 
@@ -44,9 +41,10 @@ function bounds(range, size) {
 }
 
 async function serve(event, name) {
-  const grant = await requestKey(event.clientId, name)
+  const grant = await requestKey(event.clientId, name, event.request.method !== 'HEAD')
   const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
   if (!grant) return new Response(null, { status: 403, headers })
+  if (grant.failed) return new Response(null, { status: 502, headers })
   const { key, entry: { size, type, parts, step } } = grant
   const range = event.request.headers.get('Range')
   const segment = bounds(range, size)
@@ -59,6 +57,10 @@ async function serve(event, name) {
   headers['Content-Length'] = String(end - start + 1)
   headers['Accept-Ranges'] = 'bytes'
   if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size
+  if (grant.bytes) {
+    const data = new Uint8Array(grant.bytes, start, end - start + 1)
+    return new Response(data, { status: range ? 206 : 200, headers })
+  }
   let part = Math.floor(start / step)
   const body = event.request.method === 'HEAD' ? null : new ReadableStream({
     async pull(controller) {
@@ -91,7 +93,8 @@ self.addEventListener('fetch', event => {
   const name = decodeURIComponent(url.pathname.slice(new URL(root).pathname.length))
   if (name === 'index.html' && url.search === '?app' && event.request.mode !== 'navigate') {
     event.respondWith(serve(event, name))
-  } else if (!publicFiles.has(name) && !['winter/key.json', 'winter/manifest.enc'].includes(name) && !name.startsWith('vault/')) {
+  } else if (!publicFiles.has(name) && !['winter/key.json', 'winter/manifest.enc'].includes(name) &&
+    !name.startsWith('vault/') && !name.startsWith('winter/vault/')) {
     event.respondWith(event.request.mode === 'navigate'
       ? new Response(null, { status: 403 }) : serve(event, name))
   }

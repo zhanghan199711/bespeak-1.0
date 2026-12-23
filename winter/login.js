@@ -71,7 +71,7 @@
     button.disabled = true
     return
   }
-  worker.addEventListener('message', event => {
+  worker.addEventListener('message', async event => {
     if (event.source !== worker.controller) return
     if (event.data.lock && key) return lock()
     const name = event.data.name
@@ -80,7 +80,23 @@
       const path = winter ? name.slice('__winter__/'.length) : name
       const area = winter ? story : { key, index }
       const entry = valid() && area && area.index && Object.prototype.hasOwnProperty.call(area.index, path) && area.index[path]
-      event.ports[0].postMessage(entry ? { key: area.key, entry, winter } : null)
+      const port = event.ports[0]
+      // Single-file requests never need to clone a CryptoKey across processes.
+      if (entry && event.data.buffer && entry.parts.length === 1) {
+        try {
+          const bytes = await readResource(entry, area.key, winter, '页面资源')
+          if (valid() && event.source === worker.controller) {
+            port.postMessage({ entry, bytes }, [bytes])
+            return
+          }
+        } catch {
+          port.postMessage({ failed: true })
+          return
+        }
+        port.postMessage(null)
+        return
+      }
+      port.postMessage(entry ? { key: area.key, entry, winter } : null)
     }
   })
 
@@ -168,17 +184,20 @@
   async function startupText(name, stage) {
     const entry = index[name]
     if (!entry || entry.parts.length !== 1) throw new Error(stage + '缺少资源记录')
+    return new TextDecoder().decode(await readResource(entry, key, false, stage))
+  }
+  async function readResource(entry, secret, winter, stage) {
     const id = entry.parts[0]
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!valid()) throw new Error('登录已过期')
       const request = new AbortController()
       const timer = setTimeout(() => request.abort(), 30000)
       try {
-        const response = await read('vault/' + id + '.enc', request.signal)
+        const response = await read((winter ? 'winter/' : '') + 'vault/' + id + '.enc', request.signal)
         const bytes = new Uint8Array(await response.arrayBuffer())
-        const data = await open(key, id, bytes)
+        const data = await open(secret, id, bytes)
         if (data.byteLength !== entry.size) throw new Error('Invalid size')
-        return new TextDecoder().decode(data)
+        return data
       } catch (error) {
         if (attempt) {
           const reason = error.status ? 'HTTP ' + error.status :
