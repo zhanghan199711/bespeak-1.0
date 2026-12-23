@@ -10,7 +10,6 @@
   const channel = window.BroadcastChannel && new BroadcastChannel('private:' + location.pathname.replace(/index\.html$/, ''))
   let key, index, limit, idle, story
   let generation = 0
-  let startupStage
 
   function clear() {
     generation++
@@ -85,10 +84,15 @@
     }
   })
 
-  async function read(name) {
-    const result = await fetch(name, { cache: 'no-store', redirect: 'error' })
-    if (!result.ok) throw new Error('Resource unavailable')
+  async function read(name, signal) {
+    const result = await fetch(name, { cache: 'no-store', redirect: 'error', signal })
+    if (!result.ok) throw Object.assign(new Error('Resource unavailable'), { status: result.status })
     return result
+  }
+  function open(secret, label, data) {
+    return crypto.subtle.decrypt({
+      name: 'AES-GCM', iv: data.subarray(0, 12), additionalData: encode(label)
+    }, secret, data.subarray(12))
   }
   async function unlock(username, password, prefix = '') {
     const { version, salt, wrapped, iterations, winter } = await (await read(prefix + 'key.json')).json()
@@ -98,9 +102,6 @@
     const wrapping = await subtle.deriveKey({
       name: 'PBKDF2', hash: 'SHA-256', salt: hex(salt), iterations
     }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt'])
-    const open = (secret, label, data) => subtle.decrypt({
-      name: 'AES-GCM', iv: data.subarray(0, 12), additionalData: encode(label)
-    }, secret, data.subarray(12))
     let raw
     try {
       raw = await open(wrapping, 'master', hex(wrapped))
@@ -162,30 +163,88 @@
       throw error
     }
   }
-  async function start() {
-    startupStage = '首页文档'
-    const html = await (await read('index.html?app')).text()
-    const doc = new DOMParser().parseFromString(html, 'text/html')
-    if (!doc.getElementById('app')) throw new Error('Invalid application document')
-    window.privateAccess = access
-    const load = (tag, attr, url) => new Promise((resolve, reject) => {
-      const element = document.createElement(tag)
-      if (tag === 'link') element.rel = 'stylesheet'
-      element.onload = resolve
-      element.onerror = () => {
-        startupStage = tag === 'link' ? '首页样式' : '首页脚本'
-        reject(new Error('Resource unavailable'))
+  // Bootstrap from the authenticated manifest even before Safari routes requests
+  // through the worker. Only audio is split into multiple parts by the packager.
+  async function startupText(name, stage) {
+    const entry = index[name]
+    if (!entry || entry.parts.length !== 1) throw new Error(stage + '缺少资源记录')
+    const id = entry.parts[0]
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!valid()) throw new Error('登录已过期')
+      const request = new AbortController()
+      const timer = setTimeout(() => request.abort(), 30000)
+      try {
+        const response = await read('vault/' + id + '.enc', request.signal)
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        const data = await open(key, id, bytes)
+        if (data.byteLength !== entry.size) throw new Error('Invalid size')
+        return new TextDecoder().decode(data)
+      } catch (error) {
+        if (attempt) {
+          const reason = error.status ? 'HTTP ' + error.status :
+            request.signal.aborted ? '请求超时' :
+              error instanceof TypeError ? '网络请求中断' : '文件校验失败'
+          throw new Error(stage + '加载失败（' + reason + '）')
+        }
+      } finally {
+        clearTimeout(timer)
       }
-      element[attr] = url
-      document.head.appendChild(element)
-    })
-    await Promise.all([...doc.querySelectorAll('link[rel=stylesheet]')].map(link =>
-      load('link', 'href', link.getAttribute('href'))))
-    document.body.replaceChildren(doc.getElementById('app'))
-    for (const script of doc.querySelectorAll('script[src]')) {
-      await load('script', 'src', script.getAttribute('src'))
+      await new Promise(resolve => setTimeout(resolve, 500))
     }
   }
+
+  async function start() {
+    const html = await startupText('index.html', '首页文档')
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    const mount = doc.getElementById('app')
+    const styles = [...doc.querySelectorAll('link[rel=stylesheet]')]
+    const scripts = [...doc.querySelectorAll('script[src]')]
+    if (!mount || !scripts.length) throw new Error('首页文档格式异常')
+    // Finish every download before running any script so retry never mounts twice.
+    const elements = await Promise.all([...styles, ...scripts].map(async node => {
+      const css = node.tagName === 'LINK'
+      const name = node.getAttribute(css ? 'href' : 'src').replace(/^\.\//, '')
+      const text = await startupText(name, css ? '首页样式' : '首页脚本')
+      const element = document.createElement(css ? 'style' : 'script')
+      // Vue CLI emits ../../assets/ relative to assets/css/*.css.
+      element.textContent = css ? text.replace(/url\((['"]?)\.\.\/\.\.\/assets\//g, 'url($1./assets/') : text
+      return element
+    }))
+    if (!valid()) return
+    document.body.replaceChildren(mount)
+    for (const element of elements) document.head.appendChild(element)
+  }
+
+  async function loadHome() {
+    button.disabled = true
+    button.textContent = '正在加载首页…'
+    alert.textContent = ''
+    try {
+      await start()
+    } catch (error) {
+      if (!valid()) return
+      alert.textContent = error.message
+      button.textContent = '重新加载首页'
+      button.disabled = false
+    }
+  }
+  function openHome() {
+    access.enterWinter = enterWinter
+    const exit = document.createElement('button')
+    exit.type = 'button'
+    exit.textContent = '退出登录'
+    exit.onclick = () => lock()
+    account.value = ''
+    account.remove()
+    input.remove()
+    form.appendChild(exit)
+    form.onsubmit = event => {
+      event.preventDefault()
+      if (!button.disabled && valid()) loadHome()
+    }
+    return loadHome()
+  }
+
   form.onsubmit = async event => {
     event.preventDefault()
     if (button.disabled) return
@@ -211,19 +270,14 @@
       key = secrets.key || story.key
       index = secrets.index
       window.privateAccess = access
-      if (index) {
-        access.enterWinter = enterWinter
-        await start()
-      } else {
-        startupStage = '圣诞页面'
-        await enterWinter()
-      }
+      if (index) return openHome()
+      await enterWinter()
     } catch (error) {
       if (key) {
         clear()
         const reason = navigator.onLine === false ? '网络已断开' :
           error instanceof TypeError ? '请求中断' : '请检查网络'
-        document.body.textContent = startupStage + '加载失败（' + reason + '）。'
+        document.body.textContent = '圣诞页面加载失败（' + reason + '）。'
         const retry = document.createElement('button')
         retry.textContent = '刷新并重新登录'
         retry.onclick = () => location.reload()
