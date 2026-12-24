@@ -10,3 +10,12 @@
 #gate .orbit:before,#gate .orbit:after{content:"";float:left;width:68px;height:68px;margin:-24px 0 0 -4px;border-radius:50%;background:radial-gradient(circle at 32% 24%,#bcf4ef,#568dcc 60%,#344984);box-shadow:0 12px 26px #819ed542}
 #gate .orbit:after{float:right;width:46px;height:46px;margin:14px -6px 0 0;background:radial-gradient(circle at 34% 26%,#ffdfbc,#e78771 60%,#a04246)}
 #gate input + input{margin-top:12px}
+
+#gate form.busy input,#gate form.busy button,#gate form.busy [role=alert]{display:none}
+#gate .unlock{min-height:214px;padding-top:18px;box-sizing:border-box}
+#gate .unlock-row{display:flex;justify-content:space-between;align-items:center;color:#303e58;font-weight:500}
+#gate .unlock strong{font-size:22px;font-variant-numeric:tabular-nums;color:#365898}
+#gate .track{height:10px;margin:14px 0 16px;border-radius:10px;background:#dfe6f1;overflow:hidden}
+#gate .track div{height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#5384ce,#9485c3,#e48778);transition:width .16s linear}
+#gate .unlock p{font-size:14px;letter-spacing:0;line-height:1.6;color:#586379}
+@media(prefers-reduced-motion:reduce){#gate .track div{transition:none}}
