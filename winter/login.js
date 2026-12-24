@@ -140,8 +140,34 @@
     area.story = { key: secret, index: JSON.parse(new TextDecoder().decode(decoded)) }
     return area
   }
+  // Only store authenticated ciphertext. Cache failures must never block login.
+  const pendingParts = new Map()
+  const vaultCache = window.isSecureContext
+    ? Promise.resolve().then(() => caches.open('vault-v1:' + new URL('.', location.href).pathname)).catch(() => null)
+    : Promise.resolve(null)
+
+  async function pruneVault(area, prefix) {
+    const cache = await vaultCache
+    if (!area || !cache) return
+    const root = new URL(prefix + 'vault/', location.href).href
+    const live = new Set(Object.values(area.index).map(entry => root + entry.parts[0] + '.enc'))
+    for (const request of await cache.keys()) {
+      if (request.url.startsWith(root) && !live.has(request.url)) await cache.delete(request)
+    }
+  }
+
+  function warmWinter() {
+    if (!story || !valid()) return
+    const scene = innerHeight >= innerWidth ? '1-tall' : '1-wide'
+    for (const name of ['winter.css', 'winter.js', scene + '.preview.webp', scene + '.webp']) {
+      const entry = story.index[name]
+      if (entry) readResource(entry, story.key, true, name).catch(() => {})
+    }
+  }
+
   async function enterWinter() {
     if (!valid() || !story || access.destroyWorld) throw new Error('Unavailable')
+    warmWinter()
     const title = document.title
     const home = document.getElementById('app')
     const styles = [...document.querySelectorAll('link[rel=stylesheet],style')].filter(el => !el.disabled)
@@ -188,17 +214,35 @@
   }
   async function readResource(entry, secret, winter, stage) {
     const id = entry.parts[0]
+    const url = (winter ? 'winter/' : '') + 'vault/' + id + '.enc'
+    // A service worker reply transfers its buffer, so concurrent readers need independent copies.
+    const pending = pendingParts.get(url)
+    if (pending) return (await pending).slice(0)
+    const task = loadPart(entry, secret, stage, id, url)
+    pendingParts.set(url, task)
+    try {
+      return await task
+    } finally {
+      pendingParts.delete(url)
+    }
+  }
+
+  async function loadPart(entry, secret, stage, id, url) {
+    const cache = entry.size <= 4 * 1024 * 1024 ? await vaultCache : null
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!valid()) throw new Error('登录已过期')
       const request = new AbortController()
       const timer = setTimeout(() => request.abort(), 30000)
       try {
-        const response = await read((winter ? 'winter/' : '') + 'vault/' + id + '.enc', request.signal)
+        const hit = cache && !attempt && await cache.match(url).catch(() => null)
+        const response = hit || await read(url, request.signal)
         const bytes = new Uint8Array(await response.arrayBuffer())
         const data = await open(secret, id, bytes)
         if (data.byteLength !== entry.size) throw new Error('Invalid size')
+        if (cache && !hit) await cache.put(url, new Response(bytes)).catch(() => {})
         return data
       } catch (error) {
+        if (cache) await cache.delete(url).catch(() => {})
         if (attempt) {
           const reason = error.status ? 'HTTP ' + error.status :
             request.signal.aborted ? '请求超时' :
@@ -240,6 +284,10 @@
     alert.textContent = ''
     try {
       await start()
+      if (!navigator.connection || !navigator.connection.saveData) {
+        if (window.requestIdleCallback) window.requestIdleCallback(warmWinter, { timeout: 1800 })
+        else setTimeout(warmWinter, 400)
+      }
     } catch (error) {
       if (!valid()) return
       alert.textContent = error.message
@@ -288,6 +336,8 @@
       story = secrets.story
       key = secrets.key || story.key
       index = secrets.index
+      pruneVault(story, 'winter/').catch(() => {})
+      if (index) pruneVault(secrets, '').catch(() => {})
       window.privateAccess = access
       if (index) return openHome()
       await enterWinter()
