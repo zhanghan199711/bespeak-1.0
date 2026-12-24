@@ -5,7 +5,51 @@
   const button = form.querySelector('button')
   const alert = form.querySelector('[role=alert]')
   const progress = form.querySelector('.unlock')
+  const tip = progress.querySelector('.tip')
+  const line = tip.querySelector('span')
+  const greetings = ['你来啦，先把今天的疲惫放在门口吧。', '肩膀放松一点，慢慢呼一口气。', '今天有没有一件小事，让你偷偷笑了一下？']
+  const homeTips = [
+    '地球和火星，今天想先去哪一颗？',
+    '翻相册的时候，猜猜哪张照片我看了最多遍？',
+    '要是能把今天装进相册，你会选哪一刻？',
+    '去火星听首歌吧，耳机分你一半。',
+    '小家的灯亮着，沙发上给你留了个位置。',
+    '偶尔也想回到照片里，再牵一次你的手。',
+    '想给明年的我们留一句什么话？',
+    '绕了这么大一圈，最喜欢的还是和你一起回家。'
+  ]
+  const snowTips = [
+    '窗外下雪啦，手冷的话，放我口袋里吧。',
+    '第一片雪落下时，你许了什么愿？',
+    '待会儿一起点亮圣诞树，好不好？',
+    '如果雪人少一条围巾，我们就分它一条。',
+    '热可可给你留了半杯，棉花糖全归你。',
+    '有一封信藏在雪夜里，想等你慢慢读。'
+  ]
+  let tipTimer, tips, nextTip
+  function changeTip() {
+    clearTimeout(tipTimer)
+    line.textContent = tips[nextTip++ % tips.length]
+    if (line.animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      line.animate([{ opacity: 0 }, { opacity: 1 }], 320)
+    }
+    tipTimer = setTimeout(changeTip, 5500)
+  }
+  tip.onclick = changeTip
+
   function showProgress(percent) {
+    if (progress.hidden) {
+      tip.disabled = false
+      tips = greetings
+      nextTip = 0
+      line.textContent = '首次加载可能需要几分钟，请保持页面打开'
+      tipTimer = setTimeout(changeTip, 5500)
+    }
+    if (percent === 100) {
+      clearTimeout(tipTimer)
+      tip.disabled = true
+      line.textContent = index ? '灯亮了，欢迎回家。' : '雪落下来了，我们一起去看吧。'
+    }
     form.classList.add('busy')
     progress.hidden = false
     const track = progress.querySelector('.track')
@@ -13,9 +57,9 @@
     track.firstElementChild.style.width = percent + '%'
     progress.querySelector('strong').textContent = percent + '%'
     progress.querySelector('[role=status]').textContent = percent === 100 ? '正在进入世界' : '正在解锁'
-    progress.querySelector('p').hidden = percent === 100
   }
   function hideProgress() {
+    clearTimeout(tipTimer)
     form.classList.remove('busy')
     progress.hidden = true
   }
@@ -27,6 +71,7 @@
   let generation = 0
 
   function clear() {
+    clearTimeout(tipTimer)
     generation++
     sessionParts.clear()
     if (access.destroyWorld) access.destroyWorld()
@@ -173,7 +218,28 @@
     }
   }
 
+  async function waitForRetry(message) {
+    clearTimeout(tipTimer)
+    tip.disabled = true
+    line.textContent = message
+    const status = progress.querySelector('[role=status]')
+    status.textContent = '进度已保留'
+    const resume = document.createElement('button')
+    resume.type = 'button'
+    resume.className = 'resume'
+    resume.textContent = '继续加载'
+    progress.appendChild(resume)
+    await new Promise(resolve => { resume.onclick = resolve })
+    resume.remove()
+    if (!valid()) return
+    status.textContent = '正在解锁'
+    tip.disabled = false
+    changeTip()
+  }
+
   async function prepareResources() {
+    tips = index ? homeTips : snowTips
+    nextTip = 0
     const jobs = []
     let total = 0
     for (const [area, winter] of [[story, true], [{ key, index }, false]]) {
@@ -184,7 +250,8 @@
         total += entry.size
       }
     }
-    let cursor = 0
+    const remaining = new Set(jobs)
+    let queue
     let done = 0
     let failure
     let displayed = 0
@@ -195,19 +262,35 @@
       showProgress(percent)
     }
     async function download() {
-      while (!failure && cursor < jobs.length) {
-        const { area, winter, entry } = jobs[cursor++]
+      while (!failure && queue.length && valid()) {
+        const job = queue.pop()
+        const { area, winter, entry } = job
         try {
           await readResource(entry, area.key, winter, '资源')
+          remaining.delete(job)
           done += entry.size
           report()
         } catch (error) {
-          failure = error
+          failure = failure || error
         }
       }
     }
-    await Promise.all(Array.from({ length: 6 }, download))
-    if (failure) throw failure
+    let concurrency = matchMedia('(pointer: coarse)').matches ? 3 : 6
+    let automatic = true
+    while (remaining.size && valid()) {
+      queue = Array.from(remaining).reverse()
+      failure = null
+      await Promise.all(Array.from({ length: concurrency }, download))
+      if (!failure || !valid()) return
+      concurrency = 2
+      if (automatic && navigator.onLine !== false) {
+        automatic = false
+        progress.querySelector('[role=status]').textContent = '正在重试'
+        await new Promise(resolve => setTimeout(resolve, 2000))
+      } else {
+        await waitForRetry(navigator.onLine === false ? '网络已断开，连接后可继续。' : failure.message)
+      }
+    }
   }
 
   async function enterWinter() {
@@ -305,7 +388,7 @@
           const reason = error.status ? 'HTTP ' + error.status :
             request.signal.aborted ? '请求超时' :
               error instanceof TypeError ? '网络请求中断' : '文件校验失败'
-          throw new Error(stage + '加载失败（' + reason + '）')
+          throw new Error(stage + '加载失败（' + reason + '），编号 ' + id.slice(0, 8))
         }
       } finally {
         clearTimeout(timer)
