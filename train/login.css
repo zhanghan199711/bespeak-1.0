@@ -1,0 +1,24 @@
+#gate{display:grid;place-items:center;min-height:100vh;background:radial-gradient(ellipse at 18% 36%,#eaf3fc,transparent 60%),radial-gradient(ellipse at 88% 70%,#ffe6e1,transparent 55%),#fff;color:#1d1d1f;text-align:center;font:16px system-ui,sans-serif}
+#gate form{width:min(340px,84vw)}
+#gate h1{font-size:38px;margin:0}
+#gate p{color:#686870;letter-spacing:2px}
+#gate input,#gate button{box-sizing:border-box;width:100%;border-radius:15px;padding:16px;font:inherit;border:1px solid #dedee4;background:#ffffffcc}
+#gate button{background:#22232a;color:white;margin-top:14px;cursor:pointer}
+#gate button:disabled{opacity:.55}
+#gate [role=alert]{font-size:14px;color:#a23440;min-height:40px;letter-spacing:0}
+#gate .orbit{margin:58px auto;width:170px;height:55px;border:1px solid #bbc6d7;border-radius:100%;transform:rotate(-18deg)}
+#gate .orbit:before,#gate .orbit:after{content:"";float:left;width:68px;height:68px;margin:-24px 0 0 -4px;border-radius:50%;background:radial-gradient(circle at 32% 24%,#bcf4ef,#568dcc 60%,#344984);box-shadow:0 12px 26px #819ed542}
+#gate .orbit:after{float:right;width:46px;height:46px;margin:14px -6px 0 0;background:radial-gradient(circle at 34% 26%,#ffdfbc,#e78771 60%,#a04246)}
+#gate input + input{margin-top:12px}
+
+#gate form.busy input,#gate form.busy button:not(.tip):not(.resume),#gate form.busy [role=alert]{display:none}
+#gate .unlock{min-height:214px;padding-top:18px;box-sizing:border-box}
+#gate .unlock-row{display:flex;justify-content:space-between;align-items:center;color:#303e58;font-weight:500}
+#gate .unlock strong{font-size:22px;font-variant-numeric:tabular-nums;color:#365898}
+#gate .track{height:10px;margin:14px 0 16px;border-radius:10px;background:#dfe6f1;overflow:hidden}
+#gate .track div{height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#5384ce,#9485c3,#e48778);transition:width .16s linear}
+@media(prefers-reduced-motion:reduce){#gate .track div{transition:none}}
+
+#gate .unlock .tip{display:block;background:transparent;border:0;margin:0;padding:0;color:#394c70;font-size:15px;line-height:1.6}
+#gate .tip span{display:grid;align-items:center;min-height:3.2em;text-wrap:balance}
+#gate .tip:disabled{opacity:1;cursor:default}

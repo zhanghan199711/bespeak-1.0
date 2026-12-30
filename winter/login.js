@@ -61,7 +61,7 @@
   const encode = value => new TextEncoder().encode(value)
   const hex = value => Uint8Array.from(value.match(/../g), pair => parseInt(pair, 16))
   const channel = window.BroadcastChannel && new BroadcastChannel('private:' + location.pathname.replace(/index\.html$/, ''))
-  let key, index, limit, idle, story
+  let key, index, limit, idle, story, journey
   let generation = 0
 
   function clear() {
@@ -70,7 +70,7 @@
     sessionParts.clear()
     if (access.destroyWorld) access.destroyWorld()
     access.destroyWorld = null
-    key = index = story = null
+    key = index = story = journey = null
     input.value = ''
     document.querySelectorAll('audio,video').forEach(media => media.pause())
   }
@@ -109,7 +109,7 @@
   function renew() {
     if (valid()) idle = Date.now() + 1800000
   }
-  const access = { valid, renew, logout: () => lock(true) }
+  const access = { valid, renew, get newyear() { return Boolean(journey && !index) }, logout: () => lock(true) }
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove', 'timeupdate']) {
     window.addEventListener(type, event => {
       if (!key || !event.isTrusted) return
@@ -131,9 +131,9 @@
     if (event.data.lock && key) return lock()
     const name = event.data.name
     if (event.ports[0]) {
-      const winter = name.startsWith('__winter__/')
-      const path = winter ? name.slice('__winter__/'.length) : name
-      const area = winter ? story : { key, index }
+      const winter = name.startsWith('__train__/') ? 'train' : name.startsWith('__winter__/')
+      const path = winter === 'train' ? name.slice('__train__/'.length) : winter ? name.slice('__winter__/'.length) : name
+      const area = winter === 'train' ? journey : winter ? story : { key, index }
       const entry = valid() && area && area.index && Object.prototype.hasOwnProperty.call(area.index, path) && area.index[path]
       const port = event.ports[0]
       // Single-file requests never need to clone a CryptoKey across processes.
@@ -165,8 +165,10 @@
       name: 'AES-GCM', iv: data.subarray(0, 12), additionalData: encode(label)
     }, secret, data.subarray(12))
   }
-  async function unlock(username, password, prefix = '') {
-    const { version, salt, wrapped, iterations, winter } = await (await read(prefix + 'key.json')).json()
+  async function unlock(username, password, prefix = '', guest = false) {
+    const meta = await (await read(prefix + 'key.json')).json()
+    const { version, iterations, winter, train } = meta
+    const { salt, wrapped } = guest ? meta.guest : meta
     if (!username || version !== 2 || iterations !== 600000) throw new Error('Invalid package')
     const subtle = crypto.subtle
     const base = await subtle.importKey('raw', encode(JSON.stringify([username, password])), 'PBKDF2', false, ['deriveKey'])
@@ -177,7 +179,10 @@
     try {
       raw = await open(wrapping, 'master', hex(wrapped))
     } catch (error) {
-      if (prefix || error.name !== 'OperationError') throw error
+      if (error.name !== 'OperationError') throw error
+      if (prefix === 'winter/') return unlock(username, password, 'train/')
+      if (prefix === 'train/' && !guest && meta.guest) return unlock(username, password, prefix, true)
+      if (prefix) throw error
       return unlock(username, password, 'winter/')
     }
     const master = await subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt'])
@@ -185,7 +190,16 @@
     const bytes = new Uint8Array(await (await read(prefix + 'manifest.enc')).arrayBuffer())
     const manifest = await open(master, 'manifest', bytes)
     const area = { key: master, index: JSON.parse(new TextDecoder().decode(manifest)) }
+    if (prefix === 'train/') return { journey: area }
     if (prefix) return { story: area }
+    if (train) {
+      const rawTrain = await open(master, 'train-v1', hex(train))
+      const trainSecret = await subtle.importKey('raw', rawTrain, 'AES-GCM', false, ['decrypt'])
+      new Uint8Array(rawTrain).fill(0)
+      const file = await (await read('train/manifest.enc')).arrayBuffer()
+      const data = await open(trainSecret, 'manifest', new Uint8Array(file))
+      area.journey = { key: trainSecret, index: JSON.parse(new TextDecoder().decode(data)) }
+    }
     if (!winter) return area
     const material = await open(master, 'winter-v1', hex(winter))
     const secret = await subtle.importKey('raw', material, 'AES-GCM', false, ['decrypt'])
@@ -206,7 +220,10 @@
     const cache = await vaultCache
     if (!area || !cache) return
     const root = new URL(prefix + 'vault/', location.href).href
-    const live = new Set(Object.values(area.index).map(entry => root + entry.parts[0] + '.enc'))
+    const live = new Set()
+    for (const entry of Object.values(area.index)) {
+      for (const id of entry.parts) live.add(root + id + '.enc')
+    }
     for (const request of await cache.keys()) {
       if (request.url.startsWith(root) && !live.has(request.url)) await cache.delete(request)
     }
@@ -287,8 +304,8 @@
     }
   }
 
-  async function enterWinter() {
-    if (!valid() || !story || access.destroyWorld) throw new Error('Unavailable')
+  async function enterWinter(train = false) {
+    if (!valid() || !(train ? journey : story) || access.destroyWorld) throw new Error('Unavailable')
     const title = document.title
     const home = document.getElementById('app')
     const styles = [...document.querySelectorAll('link[rel=stylesheet],style')].filter(el => !el.disabled)
@@ -314,8 +331,8 @@
         document.body.appendChild(mount)
       } else document.body.replaceChildren(mount)
       css.rel = 'stylesheet'
-      css.href = './__winter__/winter.css'
-      script.src = './__winter__/winter.js'
+      css.href = train ? './__train__/newyear.css' : './__winter__/winter.css'
+      script.src = train ? './__train__/newyear.js' : './__winter__/winter.js'
       for (const element of [css, script]) {
         await new Promise((resolve, reject) => {
           element.onload = resolve
@@ -336,7 +353,7 @@
     }
   }
   // Bootstrap from the authenticated manifest even before Safari routes requests
-  // through the worker. Only audio is split into multiple parts by the packager.
+  // through the worker. Audio and video can span multiple encrypted parts.
   async function startupText(name, stage) {
     const entry = index[name]
     if (!entry || entry.parts.length !== 1) throw new Error(stage + '缺少资源记录')
@@ -344,11 +361,11 @@
   }
   async function readResource(entry, secret, winter, stage) {
     const id = entry.parts[0]
-    const url = (winter ? 'winter/' : '') + 'vault/' + id + '.enc'
+    const url = (winter === 'train' ? 'train/' : winter ? 'winter/' : '') + 'vault/' + id + '.enc'
     // A service worker reply transfers its buffer, so concurrent readers need independent copies.
     const pending = pendingParts.get(url)
     if (pending) return (await pending).slice(0)
-    const task = loadPart(entry, secret, stage, id, url)
+    const task = loadPart(entry, secret, stage, id, url, winter === 'train' || !entry.type.startsWith('audio/'))
     pendingParts.set(url, task)
     try {
       return await task
@@ -357,8 +374,8 @@
     }
   }
 
-  async function loadPart(entry, secret, stage, id, url) {
-    const cache = entry.type.startsWith('audio/') ? null : await vaultCache
+  async function loadPart(entry, secret, stage, id, url, cacheable) {
+    const cache = cacheable ? await vaultCache : null
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!valid()) throw new Error('登录已过期')
       const request = new AbortController()
@@ -369,7 +386,7 @@
         const bytes = saved || new Uint8Array(await (hit || await read(url, request.signal)).arrayBuffer())
         const data = await open(secret, id, bytes)
         if (data.byteLength !== entry.size) throw new Error('Invalid size')
-        if (!hit && !saved && !entry.type.startsWith('audio/') && valid()) {
+        if (!hit && !saved && cacheable && valid()) {
           // Keep ciphertext in session memory when storage is unavailable or full.
           if (cache) await cache.put(url, new Response(bytes)).catch(() => sessionParts.set(url, bytes))
           else sessionParts.set(url, bytes)
@@ -441,7 +458,8 @@
     }
   }
   function openHome() {
-    access.enterWinter = async () => {
+    access.enterWinter = async train => {
+      if (train) return enterWinter(true)
       if (!valid() || !story) throw new Error('Unavailable')
       for (const entry of Object.values(story.index)) {
         if (!valid()) throw new Error('Expired')
@@ -489,16 +507,19 @@
       limit = Date.now() + 28800000
       idle = Date.now() + 1800000
       story = secrets.story
-      key = secrets.key || story.key
+      journey = secrets.journey
+      key = secrets.key || (journey || story).key
+      pruneVault(journey, 'train/').catch(() => {})
       index = secrets.index
+      access.newyearPreview = Boolean(index && journey && username === 'mfz')
       pruneVault(story, 'winter/').catch(() => {})
       if (index) pruneVault(secrets, '').catch(() => {})
-      if (!index) await prepareResources()
+      if (!index && story) await prepareResources()
       if (!valid() || generation !== attempt) return
       renew()
       window.privateAccess = access
       if (index) return openHome()
-      await enterWinter()
+      await enterWinter(Boolean(journey))
     } catch (error) {
       if (key) {
         clear()

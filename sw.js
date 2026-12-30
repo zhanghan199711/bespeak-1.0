@@ -21,14 +21,76 @@ async function requestKey(clientId, name, buffer = false) {
   })
 }
 
-async function readPart(key, id, winter, retry) {
-  const url = root + (winter ? 'winter/' : '') + 'vault/' + id + '.enc'
-  const response = await fetch(url, { redirect: 'error', cache: retry ? 'reload' : 'default' })
-  if (!response.ok) throw new Error('Missing part')
-  const bytes = new Uint8Array(await response.arrayBuffer())
+function partUrl(id, winter) {
+  return root + (winter === 'train' ? 'train/' : winter ? 'winter/' : '') + 'vault/' + id + '.enc'
+}
+
+async function decryptPart(key, id, bytes) {
   return new Uint8Array(await crypto.subtle.decrypt({
     name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: new TextEncoder().encode(id)
   }, key, bytes.subarray(12)))
+}
+
+async function readPart(key, id, winter, retry) {
+  const response = await fetch(partUrl(id, winter), { redirect: 'error', cache: retry ? 'reload' : 'default' })
+  if (!response.ok) throw new Error('Missing part')
+  return decryptPart(key, id, new Uint8Array(await response.arrayBuffer()))
+}
+
+// Only ciphertext goes to Cache Storage. Share in-flight work within one authorized page.
+const pendingFilm = new Map()
+const filmCache = Promise.resolve().then(() => caches.open('vault-v1:' + new URL(root).pathname)).catch(() => null)
+
+async function filmPart(clientId, grant, part, warming = false) {
+  const id = grant.entry.parts[part]
+  const token = clientId + ':' + id
+  const cache = await filmCache
+  if (warming && !cache) return { cached: false }
+  if (pendingFilm.has(token)) return pendingFilm.get(token)
+  const task = loadFilmPart(grant, part, cache)
+  pendingFilm.set(token, task)
+  try {
+    return await task
+  } finally {
+    pendingFilm.delete(token)
+  }
+}
+
+async function loadFilmPart({ key, entry, winter }, part, cache) {
+  const id = entry.parts[part]
+  const url = partUrl(id, winter)
+  const size = Math.min(entry.step, entry.size - part * entry.step)
+  async function verify(bytes) {
+    const data = await decryptPart(key, id, bytes)
+    if (data.byteLength !== size) throw new Error('Invalid film part')
+    return data
+  }
+  const hit = cache && await cache.match(url).catch(() => null)
+  if (hit) {
+    try {
+      return { data: await verify(new Uint8Array(await hit.arrayBuffer())), cached: true }
+    } catch {
+      await cache.delete(url).catch(() => {})
+    }
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const request = new AbortController()
+    const timer = setTimeout(() => request.abort(), 25000)
+    try {
+      const response = await fetch(url, { redirect: 'error', cache: 'no-store', signal: request.signal })
+      if (!response.ok) throw new Error('Missing film part')
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      const data = await verify(bytes)
+      // A quota failure must not prevent the stream from consuming this part.
+      const cached = !!cache && await cache.put(url, new Response(bytes)).then(() => true, () => false)
+      return { data, cached }
+    } catch (error) {
+      if (attempt) throw error
+      await new Promise(resolve => setTimeout(resolve, 500))
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 }
 
 function bounds(range, size) {
@@ -46,6 +108,18 @@ async function serve(event, name) {
   if (!grant) return new Response(null, { status: 403, headers })
   if (grant.failed) return new Response(null, { status: 502, headers })
   const { key, entry: { size, type, parts, step } } = grant
+  const film = grant.winter === 'train' && type === 'video/mp4' && parts.length > 1
+  if (film && event.request.method === 'HEAD') headers['X-Film-Step'] = String(step)
+  if (film && event.request.headers.has('X-Cache-Part')) {
+    const part = Number(event.request.headers.get('X-Cache-Part'))
+    if (!Number.isInteger(part) || part < 0 || part >= parts.length) return new Response(null, { status: 400 })
+    try {
+      const { cached } = await filmPart(event.clientId, grant, part, true)
+      return new Response(null, { status: cached ? 204 : 507, headers })
+    } catch {
+      return new Response(null, { status: 502, headers })
+    }
+  }
   const range = event.request.headers.get('Range')
   const segment = bounds(range, size)
   if (!segment) {
@@ -72,7 +146,9 @@ async function serve(event, name) {
       const id = parts[part++]
       let bytes
       try {
-        bytes = await readPart(key, id, grant.winter, false)
+        bytes = film
+          ? (await filmPart(event.clientId, grant, part - 1)).data
+          : await readPart(key, id, grant.winter, false)
       } catch (error) {
         if (name !== 'index.html' && !/\.(css|js)$/.test(name)) throw error
         await new Promise(resolve => setTimeout(resolve, 500))
@@ -93,8 +169,8 @@ self.addEventListener('fetch', event => {
   const name = decodeURIComponent(url.pathname.slice(new URL(root).pathname.length))
   if (name === 'index.html' && url.search === '?app' && event.request.mode !== 'navigate') {
     event.respondWith(serve(event, name))
-  } else if (!publicFiles.has(name) && !['winter/key.json', 'winter/manifest.enc'].includes(name) &&
-    !name.startsWith('vault/') && !name.startsWith('winter/vault/')) {
+  } else if (!publicFiles.has(name) && !['train/key.json', 'train/manifest.enc', 'winter/key.json', 'winter/manifest.enc'].includes(name) &&
+    !name.startsWith('train/vault/') && !name.startsWith('vault/') && !name.startsWith('winter/vault/')) {
     event.respondWith(event.request.mode === 'navigate'
       ? new Response(null, { status: 403 }) : serve(event, name))
   }
