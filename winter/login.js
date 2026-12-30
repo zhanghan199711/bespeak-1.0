@@ -109,7 +109,7 @@
   function renew() {
     if (valid()) idle = Date.now() + 1800000
   }
-  const access = { valid, renew, get newyear() { return Boolean(journey && !index) }, logout: () => lock(true) }
+  const access = { valid, renew, filmDownload, get newyear() { return Boolean(journey && !index) }, logout: () => lock(true) }
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove', 'timeupdate']) {
     window.addEventListener(type, event => {
       if (!key || !event.isTrusted) return
@@ -190,7 +190,7 @@
     const bytes = new Uint8Array(await (await read(prefix + 'manifest.enc')).arrayBuffer())
     const manifest = await open(master, 'manifest', bytes)
     const area = { key: master, index: JSON.parse(new TextDecoder().decode(manifest)) }
-    if (prefix === 'train/') return { journey: area }
+    if (prefix === 'train/') return { journey: area, guest }
     if (prefix) return { story: area }
     if (train) {
       const rawTrain = await open(master, 'train-v1', hex(train))
@@ -229,33 +229,37 @@
     }
   }
 
-  async function waitForRetry(message) {
+  async function waitForAction(message, enter = false) {
     clearTimeout(tipTimer)
     tip.disabled = true
     line.textContent = message
     const status = progress.querySelector('[role=status]')
-    status.textContent = '进度已保留'
+    status.textContent = enter ? '首页已就绪' : '进度已保留'
     const resume = document.createElement('button')
     resume.type = 'button'
     resume.className = 'resume'
-    resume.textContent = '继续加载'
+    resume.textContent = enter ? '进入新年主页' : '继续加载'
     progress.appendChild(resume)
     await new Promise(resolve => { resume.onclick = resolve })
     resume.remove()
-    if (!valid()) return
+    if (!valid() || enter) return
     status.textContent = '正在解锁'
     tip.disabled = false
     changeTip()
   }
 
-  async function prepareResources() {
-    tips = index ? homeTips : snowTips
+  async function prepareResources(train = false) {
+    tips = train ? loveNotes : index ? homeTips : snowTips
+    if (train) progress.querySelector('[role=status]').textContent = '正在加载新年首页'
     nextTip = 0
     const jobs = []
     let total = 0
-    for (const [area, winter] of [[story, true], [{ key, index }, false]]) {
+    const areas = train ? [[journey, 'train']] : [[story, true], [{ key, index }, false]]
+    const artwork = ['hero', 'portrait', 'title', 'boulevard', 'alley', 'autumn', 'summer', 'spring', 'festive']
+    for (const [area, winter] of areas) {
       if (!area || !area.index) continue
-      for (const entry of Object.values(area.index)) {
+      const entries = train ? artwork.map(name => area.index[name + '.webp']) : Object.values(area.index)
+      for (const entry of entries) {
         if (entry.parts.length !== 1 || entry.type.startsWith('audio/')) continue
         jobs.push({ area, winter, entry })
         total += entry.size
@@ -299,7 +303,7 @@
         progress.querySelector('[role=status]').textContent = '正在重试'
         await new Promise(resolve => setTimeout(resolve, 2000))
       } else {
-        await waitForRetry(navigator.onLine === false ? '网络已断开，连接后可继续。' : failure.message)
+        await waitForAction(navigator.onLine === false ? '网络已断开，连接后可继续。' : failure.message)
       }
     }
   }
@@ -374,18 +378,45 @@
     }
   }
 
-  async function loadPart(entry, secret, stage, id, url, cacheable) {
+  // Use the unlocked manifest directly. Playback reads the same ciphertext via sw.js.
+  function filmDownload() {
+    const area = journey
+    const entry = valid() && area && area.index['our-2026.mp4']
+    if (!entry || entry.parts.length !== Math.ceil(entry.size / entry.step)) throw new Error('影片清单不可用')
+    const { size, step } = entry
+    return {
+      size, step,
+      async save(part, signal) {
+        if (!Number.isInteger(part) || part < 0 || part >= entry.parts.length) throw new Error('影片分片无效')
+        const id = entry.parts[part]
+        const length = Math.min(step, size - part * step)
+        await loadPart({ size: length }, area.key, '影片', id, 'train/vault/' + id + '.enc', true, signal)
+      }
+    }
+  }
+
+  async function loadPart(entry, secret, stage, id, url, cacheable, filmSignal) {
     const cache = cacheable ? await vaultCache : null
+    const storageError = () => Object.assign(new Error('无法保存影片'), { storage: true })
+    if (filmSignal && !cache) throw storageError()
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (filmSignal && filmSignal.aborted) throw new Error('取消缓存')
       if (!valid()) throw new Error('登录已过期')
       const request = new AbortController()
-      const timer = setTimeout(() => request.abort(), 30000)
+      const cancel = () => request.abort()
+      if (filmSignal) filmSignal.addEventListener('abort', cancel)
+      const timer = setTimeout(cancel, 30000)
       try {
         const hit = cache && !attempt && await cache.match(url).catch(() => null)
-        const saved = sessionParts.get(url)
+        const saved = !filmSignal && sessionParts.get(url)
         const bytes = saved || new Uint8Array(await (hit || await read(url, request.signal)).arrayBuffer())
         const data = await open(secret, id, bytes)
         if (data.byteLength !== entry.size) throw new Error('Invalid size')
+        if (filmSignal) {
+          if (!valid() || filmSignal.aborted) throw new Error('取消缓存')
+          if (!hit) await cache.put(url, new Response(bytes)).catch(() => { throw storageError() })
+          return
+        }
         if (!hit && !saved && cacheable && valid()) {
           // Keep ciphertext in session memory when storage is unavailable or full.
           if (cache) await cache.put(url, new Response(bytes)).catch(() => sessionParts.set(url, bytes))
@@ -393,6 +424,7 @@
         }
         return data
       } catch (error) {
+        if (error.storage || (filmSignal && filmSignal.aborted)) throw error
         sessionParts.delete(url)
         if (cache) await cache.delete(url).catch(() => {})
         if (attempt) {
@@ -402,6 +434,7 @@
           throw new Error(stage + '加载失败（' + reason + '），编号 ' + id.slice(0, 8))
         }
       } finally {
+        if (filmSignal) filmSignal.removeEventListener('abort', cancel)
         clearTimeout(timer)
       }
       await new Promise(resolve => setTimeout(resolve, 500))
@@ -514,6 +547,11 @@
       access.newyearPreview = Boolean(index && journey && username === 'mfz')
       pruneVault(story, 'winter/').catch(() => {})
       if (index) pruneVault(secrets, '').catch(() => {})
+      if (secrets.guest && journey) {
+        await prepareResources(true)
+        if (!valid() || generation !== attempt) return
+        await waitForAction('图片已备好，进入主页后可以提前缓存影片。', true)
+      }
       if (!index && story) await prepareResources()
       if (!valid() || generation !== attempt) return
       renew()
