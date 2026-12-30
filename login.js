@@ -248,9 +248,9 @@
     changeTip()
   }
 
-  async function prepareResources(train = false) {
+  async function prepareResources(train = false, onProgress) {
     tips = train ? loveNotes : index ? homeTips : snowTips
-    if (train) progress.querySelector('[role=status]').textContent = '正在加载新年首页'
+    if (train && !onProgress) progress.querySelector('[role=status]').textContent = '正在加载新年首页'
     nextTip = 0
     const jobs = []
     let total = 0
@@ -274,7 +274,8 @@
       const percent = total ? Math.floor(done * 100 / total) : 100
       if (percent === displayed) return
       displayed = percent
-      showProgress(percent)
+      if (onProgress) onProgress(percent)
+      else showProgress(percent)
     }
     async function download() {
       while (!failure && queue.length && valid()) {
@@ -297,10 +298,11 @@
       failure = null
       await Promise.all(Array.from({ length: concurrency }, download))
       if (!failure || !valid()) return
+      if (onProgress && (!automatic || navigator.onLine === false)) throw failure
       concurrency = 2
       if (automatic && navigator.onLine !== false) {
         automatic = false
-        progress.querySelector('[role=status]').textContent = '正在重试'
+        if (!onProgress) progress.querySelector('[role=status]').textContent = '正在重试'
         await new Promise(resolve => setTimeout(resolve, 2000))
       } else {
         await waitForAction(navigator.onLine === false ? '网络已断开，连接后可继续。' : failure.message)
@@ -384,21 +386,33 @@
     const entry = valid() && area && area.index['our-2026.mp4']
     if (!entry || entry.parts.length !== Math.ceil(entry.size / entry.step)) throw new Error('影片清单不可用')
     const { size, step } = entry
+    function readFilmPart(part, signal, playback = false) {
+      if (!Number.isInteger(part) || part < 0 || part >= entry.parts.length) throw new Error('影片分片无效')
+      const id = entry.parts[part]
+      const length = Math.min(step, size - part * step)
+      return loadPart({ size: length }, area.key, '影片', id, 'train/vault/' + id + '.enc', true, signal, playback)
+    }
     return {
       size, step,
-      async save(part, signal) {
-        if (!Number.isInteger(part) || part < 0 || part >= entry.parts.length) throw new Error('影片分片无效')
-        const id = entry.parts[part]
-        const length = Math.min(step, size - part * step)
-        await loadPart({ size: length }, area.key, '影片', id, 'train/vault/' + id + '.enc', true, signal)
+      save: (part, signal) => readFilmPart(part, signal),
+      async previewBlob(signal, report) {
+        if (!access.newyearPreview) throw new Error('未开启预览')
+        // Keep individual buffers short-lived. Only ciphertext is written to Cache Storage.
+        const chunks = []
+        for (let part = 0; part < entry.parts.length; part++) {
+          chunks.push(new Blob([await readFilmPart(part, signal, true)]))
+          report(Math.floor(chunks.length * 100 / entry.parts.length))
+        }
+        if (!valid() || signal.aborted) throw new Error('取消预览')
+        return new Blob(chunks, { type: entry.type })
       }
     }
   }
 
-  async function loadPart(entry, secret, stage, id, url, cacheable, filmSignal) {
+  async function loadPart(entry, secret, stage, id, url, cacheable, filmSignal, playback = false) {
     const cache = cacheable ? await vaultCache : null
     const storageError = () => Object.assign(new Error('无法保存影片'), { storage: true })
-    if (filmSignal && !cache) throw storageError()
+    if (filmSignal && !playback && !cache) throw storageError()
     for (let attempt = 0; attempt < 2; attempt++) {
       if (filmSignal && filmSignal.aborted) throw new Error('取消缓存')
       if (!valid()) throw new Error('登录已过期')
@@ -414,8 +428,10 @@
         if (data.byteLength !== entry.size) throw new Error('Invalid size')
         if (filmSignal) {
           if (!valid() || filmSignal.aborted) throw new Error('取消缓存')
-          if (!hit) await cache.put(url, new Response(bytes)).catch(() => { throw storageError() })
-          return
+          if (!hit && cache) await cache.put(url, new Response(bytes)).catch(() => {
+            if (!playback) throw storageError()
+          })
+          return playback ? data : undefined
         }
         if (!hit && !saved && cacheable && valid()) {
           // Keep ciphertext in session memory when storage is unavailable or full.
@@ -491,6 +507,7 @@
     }
   }
   function openHome() {
+    if (access.newyearPreview) access.prepareNewyear = onProgress => prepareResources(true, onProgress)
     access.enterWinter = async train => {
       if (train) return enterWinter(true)
       if (!valid() || !story) throw new Error('Unavailable')
