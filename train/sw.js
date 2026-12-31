@@ -47,7 +47,12 @@ async function filmPart(clientId, grant, part, warming = false) {
   const cache = await filmCache
   if (warming && !cache) return { cached: false }
   if (pendingFilm.has(token)) return pendingFilm.get(token)
-  const task = loadFilmPart(grant, part, cache)
+  const { key, entry, winter } = grant
+  const task = loadFilmPart({
+    url: partUrl(id, winter), part, cache,
+    size: Math.min(entry.step, entry.size - part * entry.step),
+    decrypt: bytes => decryptPart(key, id, bytes)
+  })
   pendingFilm.set(token, task)
   try {
     return await task
@@ -56,42 +61,127 @@ async function filmPart(clientId, grant, part, warming = false) {
   }
 }
 
-async function loadFilmPart({ key, entry, winter }, part, cache) {
-  const id = entry.parts[part]
-  const url = partUrl(id, winter)
-  const size = Math.min(entry.step, entry.size - part * entry.step)
-  async function verify(bytes) {
-    const data = await decryptPart(key, id, bytes)
-    if (data.byteLength !== size) throw new Error('Invalid film part')
-    return data
-  }
-  const hit = cache && await cache.match(url).catch(() => null)
-  if (hit) {
-    try {
-      return { data: await verify(new Uint8Array(await hit.arrayBuffer())), cached: true }
-    } catch {
-      await cache.delete(url).catch(() => {})
-    }
-  }
-  for (let attempt = 0; attempt < 2; attempt++) {
+// Shared by the page and service worker. Keep partial ciphertext in memory across retries.
+function filmTransfer({ url, size, signal, report }) {
+  const idleMs = 30000
+  // encrypt-assets.js writes a 12-byte IV and a 16-byte tag around each part.
+  const ivBytes = 12
+  const bytes = new Uint8Array(size + ivBytes + 16)
+  let received = 0
+  return async function transfer() {
+    // Never resume a complete part that failed authentication.
+    if (received === bytes.length) received = 0
     const request = new AbortController()
-    const timer = setTimeout(() => request.abort(), 25000)
+    const cancel = () => request.abort()
+    let timer
+    function progress() {
+      clearTimeout(timer)
+      timer = setTimeout(cancel, idleMs)
+      if (report) report(Math.max(0, Math.min(size, received - ivBytes)))
+    }
+    function append(chunk) {
+      if (received + chunk.length > bytes.length) {
+        received = 0
+        throw new Error('分片长度不符')
+      }
+      bytes.set(chunk, received)
+      received += chunk.length
+      progress()
+    }
+    if (signal) signal.addEventListener('abort', cancel)
     try {
-      const response = await fetch(url, { redirect: 'error', cache: 'no-store', signal: request.signal })
-      if (!response.ok) throw new Error('Missing film part')
-      const bytes = new Uint8Array(await response.arrayBuffer())
-      const data = await verify(bytes)
-      // A quota failure must not prevent the stream from consuming this part.
-      const cached = !!cache && await cache.put(url, new Response(bytes)).then(() => true, () => false)
-      return { data, cached }
+      progress()
+      const headers = received ? { Range: 'bytes=' + received + '-' } : {}
+      const response = await fetch(url, { headers, redirect: 'error', cache: 'no-store', signal: request.signal })
+      if (response.status === 200) {
+        // A server may ignore Range and return the whole part.
+        received = 0
+      } else if (response.status === 206) {
+        const expected = 'bytes ' + received + '-' + (bytes.length - 1) + '/' + bytes.length
+        if (response.headers.get('Content-Range') !== expected) {
+          received = 0
+          throw new Error('续传位置不符')
+        }
+      } else {
+        if (response.status === 416) received = 0
+        throw new Error('HTTP ' + response.status)
+      }
+      if (response.body && response.body.getReader) {
+        const reader = response.body.getReader()
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          append(value)
+        }
+      } else {
+        append(new Uint8Array(await response.arrayBuffer()))
+      }
+      if (received !== bytes.length) throw new TypeError('Incomplete film part')
+      return bytes
     } catch (error) {
-      if (attempt) throw error
-      await new Promise(resolve => setTimeout(resolve, 500))
+      const timedOut = request.signal.aborted
+      cancel()
+      if (timedOut) throw new Error('长时间未收到数据')
+      if (error instanceof TypeError) throw new Error('网络请求中断')
+      throw error
     } finally {
       clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', cancel)
     }
   }
 }
+
+async function loadFilmPart(options) {
+  const { url, size, part, cache, decrypt, signal, valid, saving } = options
+  const storageError = () => Object.assign(new Error('无法保存影片'), { storage: true })
+  function check() {
+    if (signal && signal.aborted) throw new Error('取消缓存')
+    if (valid && !valid()) throw new Error('登录已过期')
+  }
+  async function verify(bytes) {
+    const data = await decrypt(bytes)
+    if (data.byteLength !== size) throw new Error('Invalid film part')
+    return data
+  }
+  check()
+  if (saving && !cache) throw storageError()
+  const hit = cache && await cache.match(url).catch(() => null)
+  if (hit) {
+    try {
+      const data = await verify(new Uint8Array(await hit.arrayBuffer()))
+      check()
+      return { data, cached: true }
+    } catch {
+      check()
+      await cache.delete(url).catch(() => {})
+    }
+  }
+
+  const transfer = filmTransfer(options)
+  const attempts = 3
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    check()
+    let bytes, data
+    try {
+      bytes = await transfer()
+      check()
+      data = await verify(bytes)
+    } catch (error) {
+      check()
+      if (attempt === attempts || navigator.onLine === false) {
+        const reason = bytes ? '文件校验失败' : error.message
+        throw new Error('影片第 ' + (part + 1) + ' 片加载失败（' + reason + '）')
+      }
+      await new Promise(resolve => setTimeout(resolve, 500 * attempt))
+      continue
+    }
+    check()
+    const cached = !!cache && await cache.put(url, new Response(bytes)).then(() => true, () => false)
+    if (saving && !cached) throw storageError()
+    return { data, cached }
+  }
+}
+
 
 function bounds(range, size) {
   if (!range) return [0, size - 1]

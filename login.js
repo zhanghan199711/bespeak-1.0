@@ -212,8 +212,9 @@
   // Only store authenticated ciphertext. Cache failures must never block login.
   const sessionParts = new Map()
   const pendingParts = new Map()
+  const vaultName = 'vault-v1:' + new URL('.', location.href).pathname
   const vaultCache = window.isSecureContext
-    ? Promise.resolve().then(() => caches.open('vault-v1:' + new URL('.', location.href).pathname)).catch(() => null)
+    ? Promise.resolve().then(() => caches.open(vaultName)).catch(() => null)
     : Promise.resolve(null)
 
   async function pruneVault(area, prefix) {
@@ -380,59 +381,187 @@
     }
   }
 
+  // Shared by the page and service worker. Keep partial ciphertext in memory across retries.
+function filmTransfer({ url, size, signal, report }) {
+  const idleMs = 30000
+  // encrypt-assets.js writes a 12-byte IV and a 16-byte tag around each part.
+  const ivBytes = 12
+  const bytes = new Uint8Array(size + ivBytes + 16)
+  let received = 0
+  return async function transfer() {
+    // Never resume a complete part that failed authentication.
+    if (received === bytes.length) received = 0
+    const request = new AbortController()
+    const cancel = () => request.abort()
+    let timer
+    function progress() {
+      clearTimeout(timer)
+      timer = setTimeout(cancel, idleMs)
+      if (report) report(Math.max(0, Math.min(size, received - ivBytes)))
+    }
+    function append(chunk) {
+      if (received + chunk.length > bytes.length) {
+        received = 0
+        throw new Error('分片长度不符')
+      }
+      bytes.set(chunk, received)
+      received += chunk.length
+      progress()
+    }
+    if (signal) signal.addEventListener('abort', cancel)
+    try {
+      progress()
+      const headers = received ? { Range: 'bytes=' + received + '-' } : {}
+      const response = await fetch(url, { headers, redirect: 'error', cache: 'no-store', signal: request.signal })
+      if (response.status === 200) {
+        // A server may ignore Range and return the whole part.
+        received = 0
+      } else if (response.status === 206) {
+        const expected = 'bytes ' + received + '-' + (bytes.length - 1) + '/' + bytes.length
+        if (response.headers.get('Content-Range') !== expected) {
+          received = 0
+          throw new Error('续传位置不符')
+        }
+      } else {
+        if (response.status === 416) received = 0
+        throw new Error('HTTP ' + response.status)
+      }
+      if (response.body && response.body.getReader) {
+        const reader = response.body.getReader()
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          append(value)
+        }
+      } else {
+        append(new Uint8Array(await response.arrayBuffer()))
+      }
+      if (received !== bytes.length) throw new TypeError('Incomplete film part')
+      return bytes
+    } catch (error) {
+      const timedOut = request.signal.aborted
+      cancel()
+      if (timedOut) throw new Error('长时间未收到数据')
+      if (error instanceof TypeError) throw new Error('网络请求中断')
+      throw error
+    } finally {
+      clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', cancel)
+    }
+  }
+}
+
+async function loadFilmPart(options) {
+  const { url, size, part, cache, decrypt, signal, valid, saving } = options
+  const storageError = () => Object.assign(new Error('无法保存影片'), { storage: true })
+  function check() {
+    if (signal && signal.aborted) throw new Error('取消缓存')
+    if (valid && !valid()) throw new Error('登录已过期')
+  }
+  async function verify(bytes) {
+    const data = await decrypt(bytes)
+    if (data.byteLength !== size) throw new Error('Invalid film part')
+    return data
+  }
+  check()
+  if (saving && !cache) throw storageError()
+  const hit = cache && await cache.match(url).catch(() => null)
+  if (hit) {
+    try {
+      const data = await verify(new Uint8Array(await hit.arrayBuffer()))
+      check()
+      return { data, cached: true }
+    } catch {
+      check()
+      await cache.delete(url).catch(() => {})
+    }
+  }
+
+  const transfer = filmTransfer(options)
+  const attempts = 3
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    check()
+    let bytes, data
+    try {
+      bytes = await transfer()
+      check()
+      data = await verify(bytes)
+    } catch (error) {
+      check()
+      if (attempt === attempts || navigator.onLine === false) {
+        const reason = bytes ? '文件校验失败' : error.message
+        throw new Error('影片第 ' + (part + 1) + ' 片加载失败（' + reason + '）')
+      }
+      await new Promise(resolve => setTimeout(resolve, 500 * attempt))
+      continue
+    }
+    check()
+    const cached = !!cache && await cache.put(url, new Response(bytes)).then(() => true, () => false)
+    if (saving && !cached) throw storageError()
+    return { data, cached }
+  }
+}
+
+
   // Use the unlocked manifest directly. Playback reads the same ciphertext via sw.js.
   function filmDownload() {
     const area = journey
     const entry = valid() && area && area.index['our-2026.mp4']
     if (!entry || entry.parts.length !== Math.ceil(entry.size / entry.step)) throw new Error('影片清单不可用')
     const { size, step } = entry
-    function readFilmPart(part, signal, playback = false) {
+    async function readFilmPart(part, signal, saving, report) {
       if (!Number.isInteger(part) || part < 0 || part >= entry.parts.length) throw new Error('影片分片无效')
       const id = entry.parts[part]
       const length = Math.min(step, size - part * step)
-      return loadPart({ size: length }, area.key, '影片', id, 'train/vault/' + id + '.enc', true, signal, playback)
+      const { data } = await loadFilmPart({
+        url: 'train/vault/' + id + '.enc', size: length, part, signal, valid, saving, report,
+        cache: await vaultCache, decrypt: bytes => open(area.key, id, bytes)
+      })
+      if (!saving) return data
     }
     return {
       size, step,
-      save: (part, signal) => readFilmPart(part, signal),
+      save: (part, signal, report) => readFilmPart(part, signal, true, report),
+      async missingParts() {
+        // The browser may evict earlier writes during a large download.
+        const cache = await caches.open(vaultName)
+        const urls = new Set((await cache.keys()).map(request => request.url))
+        const root = new URL('train/vault/', location.href).href
+        const missing = []
+        entry.parts.forEach((id, part) => {
+          if (!urls.has(root + id + '.enc')) missing.push(part)
+        })
+        return missing
+      },
       async previewBlob(signal, report) {
         if (!access.newyearPreview) throw new Error('未开启预览')
         // Keep individual buffers short-lived. Only ciphertext is written to Cache Storage.
         const chunks = []
         for (let part = 0; part < entry.parts.length; part++) {
-          chunks.push(new Blob([await readFilmPart(part, signal, true)]))
-          report(Math.floor(chunks.length * 100 / entry.parts.length))
+          const start = part * step
+          const progress = loaded => report(Math.min(99.9, Math.floor((start + loaded) * 1000 / size) / 10))
+          chunks.push(new Blob([await readFilmPart(part, signal, false, progress)]))
+          progress(step)
         }
         if (!valid() || signal.aborted) throw new Error('取消预览')
+        report(100)
         return new Blob(chunks, { type: entry.type })
       }
     }
   }
 
-  async function loadPart(entry, secret, stage, id, url, cacheable, filmSignal, playback = false) {
+  async function loadPart(entry, secret, stage, id, url, cacheable) {
     const cache = cacheable ? await vaultCache : null
-    const storageError = () => Object.assign(new Error('无法保存影片'), { storage: true })
-    if (filmSignal && !playback && !cache) throw storageError()
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (filmSignal && filmSignal.aborted) throw new Error('取消缓存')
       if (!valid()) throw new Error('登录已过期')
       const request = new AbortController()
-      const cancel = () => request.abort()
-      if (filmSignal) filmSignal.addEventListener('abort', cancel)
-      const timer = setTimeout(cancel, 30000)
+      const timer = setTimeout(() => request.abort(), 30000)
       try {
         const hit = cache && !attempt && await cache.match(url).catch(() => null)
-        const saved = !filmSignal && sessionParts.get(url)
+        const saved = sessionParts.get(url)
         const bytes = saved || new Uint8Array(await (hit || await read(url, request.signal)).arrayBuffer())
         const data = await open(secret, id, bytes)
         if (data.byteLength !== entry.size) throw new Error('Invalid size')
-        if (filmSignal) {
-          if (!valid() || filmSignal.aborted) throw new Error('取消缓存')
-          if (!hit && cache) await cache.put(url, new Response(bytes)).catch(() => {
-            if (!playback) throw storageError()
-          })
-          return playback ? data : undefined
-        }
         if (!hit && !saved && cacheable && valid()) {
           // Keep ciphertext in session memory when storage is unavailable or full.
           if (cache) await cache.put(url, new Response(bytes)).catch(() => sessionParts.set(url, bytes))
@@ -440,7 +569,6 @@
         }
         return data
       } catch (error) {
-        if (error.storage || (filmSignal && filmSignal.aborted)) throw error
         sessionParts.delete(url)
         if (cache) await cache.delete(url).catch(() => {})
         if (attempt) {
@@ -450,7 +578,6 @@
           throw new Error(stage + '加载失败（' + reason + '），编号 ' + id.slice(0, 8))
         }
       } finally {
-        if (filmSignal) filmSignal.removeEventListener('abort', cancel)
         clearTimeout(timer)
       }
       await new Promise(resolve => setTimeout(resolve, 500))
